@@ -244,11 +244,25 @@ pub fn socket_v6() -> Result<UdpSocket, SocketError> {
     })
 }
 
+/// Consecutive send failures on one interface socket before it is rebuilt.
+///
+/// On macOS, a Wi-Fi state transition (a link flap, and on some setups a
+/// routine event every few minutes) leaves multicast sockets that existed
+/// before it permanently returning `EHOSTUNREACH`, while sockets created
+/// after it work. A socket kept for the life of the process therefore turns
+/// one transient OS event into a permanently silent peer. Rebuilding after a
+/// short run of failures recovers within seconds; a threshold above one
+/// avoids churning sockets on isolated errors.
+const SEND_FAILURES_BEFORE_REBUILD: u32 = 3;
+
 #[derive(Clone, Debug)]
 pub struct Sockets {
     v4: Option<Arc<UdpSocket>>,
     v6: Option<Arc<UdpSocket>>,
     interface_sockets_v4: Arc<RwLock<HashMap<Ipv4Addr, Arc<UdpSocket>>>>,
+    /// Consecutive send-failure counts per interface socket; entries are
+    /// cleared on the next successful send.
+    send_failures_v4: Arc<RwLock<HashMap<Ipv4Addr, u32>>>,
 }
 
 impl Sockets {
@@ -267,6 +281,7 @@ impl Sockets {
             }
         }
         let interface_sockets_v4 = Arc::new(RwLock::new(interface_sockets_v4));
+        let send_failures_v4 = Arc::new(RwLock::new(HashMap::new()));
 
         let sockets = match class {
             IpClass::Auto => {
@@ -274,6 +289,7 @@ impl Sockets {
                     v4: socket_v4(None).ok().map(Arc::new),
                     v6: socket_v6().ok().map(Arc::new),
                     interface_sockets_v4: interface_sockets_v4.clone(),
+                    send_failures_v4: send_failures_v4.clone(),
                 };
                 if socket.v4.is_none() && socket.v6.is_none() {
                     return Err(SocketError::CannotBind);
@@ -290,6 +306,7 @@ impl Sockets {
                     .then(|| socket_v6().map(Arc::new))
                     .transpose()?,
                 interface_sockets_v4: interface_sockets_v4.clone(),
+                send_failures_v4: send_failures_v4.clone(),
             },
         };
         for addr in sockets.get_all_interface_addresses_v4() {
@@ -472,6 +489,7 @@ impl Sockets {
         for (addr, socket) in interfaces.iter() {
             if let Err(e) = socket.send_to(bytes, (MDNS_IPV4, MDNS_PORT)).await {
                 tracing::error!("error sending mDNS on interface {}: {}", addr, e);
+                self.note_send_failure_v4(*addr);
             } else {
                 tracing::debug!(
                     addr = %addr,
@@ -481,12 +499,64 @@ impl Sockets {
                     "sent {} bytes on interface",
                     bytes.len()
                 );
+                self.send_failures_v4.write().unwrap().remove(addr);
                 sent_count += 1;
             }
         }
 
         if sent_count == 0 {
             tracing::error!("failed to send mDNS on any IPv4 interface in multi-interface mode");
+        }
+    }
+
+    /// Count a failed send on `addr`'s socket, rebuilding the socket after
+    /// [`SEND_FAILURES_BEFORE_REBUILD`] consecutive failures.
+    ///
+    /// See the constant for why: on macOS a socket that predates a Wi-Fi
+    /// state transition can be left permanently returning `EHOSTUNREACH`
+    /// while a newly created socket works. Rebuilding is the only recovery;
+    /// waiting does not help, and the interface set often has not changed,
+    /// so interface add/remove watching never fires.
+    fn note_send_failure_v4(&self, addr: Ipv4Addr) {
+        let failures = {
+            let mut map = self.send_failures_v4.write().unwrap();
+            let count = map.entry(addr).or_insert(0);
+            *count += 1;
+            *count
+        };
+        if failures < SEND_FAILURES_BEFORE_REBUILD {
+            return;
+        }
+        match socket_v4(Some(addr)) {
+            Ok(socket) => {
+                self.interface_sockets_v4
+                    .write()
+                    .unwrap()
+                    .insert(addr, Arc::new(socket));
+                self.send_failures_v4.write().unwrap().remove(&addr);
+                // Membership on the main receive socket is per interface and
+                // may have been invalidated by the same event; re-joining an
+                // existing membership fails harmlessly.
+                self.join_group_on_main_v4(addr);
+                tracing::warn!(
+                    "rebuilt multicast socket for interface {} after {} consecutive send failures",
+                    addr,
+                    failures
+                );
+            }
+            Err(e) => {
+                // Keep the counter at the threshold so the next failure tries
+                // again rather than waiting out another full run of failures.
+                self.send_failures_v4
+                    .write()
+                    .unwrap()
+                    .insert(addr, SEND_FAILURES_BEFORE_REBUILD);
+                tracing::warn!(
+                    "could not rebuild multicast socket for interface {}: {}",
+                    addr,
+                    e
+                );
+            }
         }
     }
 }
